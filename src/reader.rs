@@ -145,37 +145,113 @@ impl<R: io::Read> Reader<R> {
                 _ => unreachable!(), // bit depth was checked while reading the header
             }
         } else {
+            assert!(self.header.bit_depth == 1);
             // Planar, 4, 8 or 16 colors.
             let lane_length = self.header.lane_proper_length() as usize;
             let number_of_color_planes = self.header.number_of_color_planes as usize;
-            let half_len = buffer.len() / 2;
+
+            // When the width is small, `buffer` will not have enough space to perform the
+            // bitwise plane transpose (unpacking), so use a small stack array
+            let mut tmp_buf = [0u8; 80];
+            let scratch: &mut [u8] = if buffer.len() < tmp_buf.len() {
+                &mut tmp_buf
+            } else {
+                buffer
+            };
+
+            assert!(scratch.len() >= lane_length * number_of_color_planes);
 
             // Place packed rows at the first half of the buffer, this will allow us to easily unpack them.
             for i in 0..number_of_color_planes {
-                self.next_lane(&mut buffer[(lane_length * i)..(lane_length * (i + 1))])?;
+                self.next_lane(&mut scratch[(lane_length * i)..(lane_length * (i + 1))])?;
             }
 
-            for x in 0..self.width() {
-                let m = 0x80 >> (x & 7);
-                let mut v = 0;
-                for i in (0..number_of_color_planes).rev() {
-                    v <<= 1;
-                    v += if buffer[i * lane_length + (x as usize >> 3)] & m != 0 {
-                        1
-                    } else {
-                        0
-                    };
-                }
-                if x % 2 == 0 {
-                    buffer[half_len + (x / 2) as usize] = v << 4;
-                } else {
-                    buffer[half_len + (x / 2) as usize] |= v;
+            fn transpose(
+                src: &[u8],
+                dst: &mut [u8],
+                lane_length: usize,
+                src_offset: usize,
+                planes: usize,
+            ) {
+                assert!(dst.len() % 4 == 0);
+                let src_run_length = dst.len() / 4;
+                dst.fill(0);
+
+                for d in 0..planes {
+                    let lane_part = &src[d * lane_length + src_offset
+                        ..d * lane_length + src_offset + src_run_length];
+
+                    for (i, v) in lane_part.iter().enumerate() {
+                        for b in 0..8 {
+                            dst[4 * i + b / 2] |= ((v >> (7-b)) & 0x1) << (4 * (b % 2) + d);
+                        }
+                    }
                 }
             }
 
-            for i in 0..half_len {
-                buffer[i * 2] = (buffer[half_len + i] & 0xF0) >> 4;
-                buffer[i * 2 + 1] = buffer[half_len + i] & 0xF;
+            // When transposing the rows, the source and destination regions
+            // overlap slightly. Copying in two phases ensures data is never
+            // simultaneously read and written.
+            //
+            // Example, not to scale; z is output:
+            //
+            // |rrrrggggbbbbaaaa              |
+            // |rr  gg  bb  aa        zzzzzzzz|
+            // |              zzzzzzzzzzzzzzzz|
+            //
+            // Lane length: L = ceil(width / 8)
+            //
+            // Source length: P * L  bytes
+            // Dest length:   4 * L  bytes
+            // Available space: S = max(width, 80)
+            //
+            // Minimum output index is S - 4 * L >= S - width / 2 - 4
+            // Maximum input index is  4 * L - 1 < width / 2 + 4
+            //
+            // The total overlap is <= (width / 2 + 4) - (S - width / 2 - 4) <= 8,
+            // so first copy out the last 8 bytes of each line.
+            //
+            // This requires S >= P * L + 32 to itself avoid overlap.
+            // Having S >= max(width, 80) suffices.
+
+            let transposed_start = scratch.len() - 4 * lane_length;
+            if lane_length >= 8 {
+                let (src, dst) = scratch.split_at_mut(scratch.len() - 4 * 8);
+                transpose(
+                    src,
+                    dst,
+                    lane_length,
+                    lane_length - 8,
+                    number_of_color_planes,
+                );
+                let (src, dst) = scratch.split_at_mut(transposed_start);
+                transpose(
+                    src,
+                    &mut dst[..4 * (lane_length - 8)],
+                    lane_length,
+                    0,
+                    number_of_color_planes,
+                );
+            } else {
+                let (src, dst) = scratch.split_at_mut(transposed_start);
+                transpose(
+                    src,
+                    &mut dst[..4 * lane_length],
+                    lane_length,
+                    0,
+                    number_of_color_planes,
+                );
+            }
+
+            scratch.copy_within(transposed_start.., 0);
+
+            for i in (0..self.width() as usize).rev() {
+                // At the very start, this could read and write from the same pixel.
+                scratch[i] = (scratch[i / 2] >> (4 * (i % 2))) & 0xf;
+            }
+
+            if buffer.len() < tmp_buf.len() {
+                buffer.copy_from_slice(&tmp_buf[..buffer.len()]);
             }
         }
 
